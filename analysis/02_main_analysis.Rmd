@@ -1,0 +1,527 @@
+---
+title: "Step 2: the three models"
+subtitle: "Predictive gain of clinical variables over a radiomic model: primary lung adenocarcinoma versus metastasis of colorectal origin"
+author: "Renato Salgado Perrone and Cristiano Lima Hackmann"
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+params:
+  include_lobe: false
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    number_sections: true
+    code_folding: hide
+    theme: cosmo
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", fig.width = 9, fig.height = 4.6, dpi = 150)
+options(knitr.kable.NA = "")
+```
+
+# About this document {-}
+
+This document reproduces every result reported in the article. It compares three models for the probability that a lung lesion is a primary lung adenocarcinoma rather than a colorectal metastasis:
+
+| Model | Variables | Method |
+|---|---|---|
+| Model 1 (reference) | sphericity | Yeo-Johnson transformation and standardization; logistic regression with an L2 penalty, C = 1 |
+| Model 2 | sphericity, age, female sex, smoking, multiple nodules | same preprocessing and penalty as model 1, with all variables standardized |
+| Model 3 | the same five variables, on the original scale | XGBoost with a fixed configuration: depth 2, learning rate 0.05, 100 trees, no subsampling |
+
+Firth logistic regression is used to interpret the effects of the variables.
+
+**Sensitivity analysis with the lobe.** When the document is rendered with the parameter `include_lobe: true`, the lobe of the lesion (middle or lower against upper) is added to models 2 and 3 as a sixth variable, and the outputs go to `output/lobe/` instead of `output/main/`. This specification was defined after the main analysis. To render it:
+
+```r
+rmarkdown::render("analysis/02_main_analysis.Rmd", params = list(include_lobe = TRUE),
+                  output_file = "02_sensitivity_lobe.html")
+```
+
+```{r packages}
+library(readr); library(dplyr); library(tidyr); library(stringr); library(stringi)
+library(knitr); library(kableExtra); library(here); library(ggplot2); library(xgboost); library(logistf)
+
+folder <- here("analysis")
+source(here("R", "helpers.R"), encoding = "UTF-8")
+source(here("R", "models.R"), encoding = "UTF-8")
+
+INCLUDE_LOBE <- isTRUE(params$include_lobe)
+options(rcg.include_lobe = INCLUDE_LOBE)
+RUN <- if (INCLUDE_LOBE) "lobe" else "main"
+out_dir <- file.path(folder, "output", RUN)
+dir.create(file.path(out_dir, "figures"), recursive = TRUE, showWarnings = FALSE)
+dir.create(file.path(folder, "data"), showWarnings = FALSE)
+
+SEED <- 42; REPS <- 20; N_PERM <- 10; N_BOOT <- 2000
+MODEL_NAMES <- c("Model 1 (sphericity)", "Model 2 (L2 + clinical)", "Model 3 (XGBoost + clinical)")
+FIRTH_NAME <- "Model 2 with Firth correction"
+SHORT <- setNames(c("M1", "M2", "M3", "M2 Firth"), c(MODEL_NAMES, FIRTH_NAME))
+FIT <- setNames(list(fit_model1, fit_model2, fit_model3), MODEL_NAMES)
+FIT_CV <- c(FIT, setNames(list(fit_firth), FIRTH_NAME))
+VARS <- names(model_matrix(TEMPLATE_ROW))
+LABEL <- c(sphericity = "sphericity", age = "age", female = "female sex", smoking = "smoking",
+           multiple_nodules = "multiple nodules", lower_lobe = "middle or lower lobe")
+save_csv <- function(df, name) write_excel_csv(df, file.path(out_dir, name))
+fmt_msd <- function(m, s) paste0(fmt(m, 3), " (", fmt(s, 3), ")")
+p_text <- function(p) ifelse(p < 0.001, "p < 0.001", paste0("p = ", fmt_p(p)))
+```
+
+Variables in models 2 and 3 in this run: `r paste(VARS, collapse = ", ")`.
+
+# Data: one lesion per patient
+
+Five patients have more than one lesion. For each of them, only the first lesion operated on is kept, so that each observation corresponds to one patient. The surgery date is read from the raw clinical file only for this choice and is not written to any output.
+
+```{r data}
+all_lesions <- readRDS(file.path(folder, "data", "analysis_dataset.rds"))
+stopifnot(nrow(all_lesions) == 96, n_distinct(all_lesions$patient_id) == 90)
+dates <- read_surgery_dates(here("bd_clinicos_Carol.csv"))
+dataset <- first_lesion(all_lesions, dates) %>% select(-surgery_date)
+
+chosen <- all_lesions %>% filter(n_lesions_patient > 1) %>% left_join(dates, by = "id_table") %>%
+  arrange(patient_id, surgery_date) %>%
+  mutate(kept = id_table %in% dataset$id_table) %>%
+  group_by(patient_id) %>% mutate(surgery_order = row_number()) %>% ungroup() %>%
+  select(patient_id, id_table, surgery_order, diagnosis, contrast, kept)   # order only, no dates
+save_csv(chosen, "chosen_lesions.csv")
+show_table(chosen, "Patients with more than one lesion: the first one operated on is kept")
+stopifnot(nrow(dataset) == 90, n_distinct(dataset$patient_id) == 90,
+          setequal(chosen$id_table[chosen$kept], paste0("Table_", c(51, 60, 71, 72, 76))))
+
+# Test set: a random draw of 20% of the lesions, stratified by class and contrast
+# (seed 42), adjusted so that no patient is on both sides
+test_draw <- paste0("Table_", c(103, 105, 108, 20, 21, 27, 32, 38, 41, 42, 47, 51, 60, 72,
+                                82, 84, 90, 92, 95, 98))
+test_patients <- unique(all_lesions$patient_id[all_lesions$id_table %in% test_draw])
+dataset$test <- dataset$patient_id %in% test_patients
+dev <- dataset %>% filter(!test); test <- dataset %>% filter(test)
+stopifnot(nrow(dev) == 71, nrow(test) == 19)
+```
+
+The sample has `r nrow(dataset)` lesions, one per patient: `r sum(dataset$y_lung)` lung adenocarcinomas and `r sum(dataset$y_colorectal)` colorectal metastases. Development set: `r nrow(dev)` lesions (`r sum(dev$y_lung)` lung, `r sum(dev$y_colorectal)` colorectal). Test set: `r nrow(test)` lesions (`r sum(test$y_lung)` lung, `r sum(test$y_colorectal)` colorectal).
+
+## Description by class
+
+```{r descriptive}
+desc_num <- function(v, d = 3) dataset %>% group_by(diagnosis) %>%
+  summarise(value = paste0(fmt(median(.data[[v]]), d), " (", fmt(quantile(.data[[v]], 0.25), d), " to ",
+                           fmt(quantile(.data[[v]], 0.75), d), ")"), .groups = "drop") %>%
+  pivot_wider(names_from = diagnosis, values_from = value) %>% mutate(variable = paste0(v, ", median (Q1 to Q3)"), .before = 1)
+desc_cat <- function(label, cond) dataset %>% mutate(.c = cond) %>% group_by(diagnosis) %>%
+  summarise(value = paste0(sum(.c), " (", fmt(100 * mean(.c), 0), "%)"), .groups = "drop") %>%
+  pivot_wider(names_from = diagnosis, values_from = value) %>% mutate(variable = label, .before = 1)
+tab_desc <- bind_rows(desc_num("sphericity"), desc_num("age", 0),
+                      desc_cat("female sex, n (%)", dataset$sex == "Female"),
+                      desc_cat("smoking, n (%)", dataset$smoking == "Yes"),
+                      desc_cat("multiple nodules, n (%)", dataset$nodules == "Multiple"),
+                      desc_cat("middle or lower lobe, n (%)", dataset$lobe == "Middle/Lower"),
+                      desc_cat("contrast-enhanced scan, n (%)", dataset$contrast == "Yes"))
+save_csv(tab_desc, "descriptive_by_class.csv")
+show_table(tab_desc, paste0("Variables by class (", nrow(dataset), " lesions)"))
+```
+
+## Variables excluded for information leakage
+
+Previous colorectal neoplasm, CEA and the type of surgery are reported as recorded in the raw clinical file. One metastasis (`Table_110`) is recorded without previous colorectal neoplasm; this may correspond to synchronous disease or to a colorectal primary diagnosed after the lung lesion, and the record is not changed.
+
+```{r leakage}
+raw <- read_csv(here("bd_clinicos_Carol.csv"), col_types = cols(.default = "c")) %>%
+  transmute(id_table,
+            previous_colorectal_neoplasm = ifelse(normalize_text(neoplasia_previa_colonreto) == "sim", "yes", "no"),
+            cea = ifelse(str_squish(cea) == "-", "not measured", "measured"),
+            surgery = recode(normalize_text(cirurgia), cunha = "wedge resection",
+                             lobectomia = "lobectomy", segmentectomia = "segmentectomy"))
+leak <- dataset %>% select(id_table, diagnosis) %>% left_join(raw, by = "id_table")
+stopifnot(!anyNA(leak))
+tab_leak <- leak %>%
+  pivot_longer(c(previous_colorectal_neoplasm, cea, surgery), names_to = "variable", values_to = "category") %>%
+  count(variable, category, diagnosis) %>% pivot_wider(names_from = diagnosis, values_from = n, values_fill = 0)
+save_csv(tab_leak, "leakage_by_class.csv")
+show_table(tab_leak, "Variables excluded for information leakage, by class")
+stopifnot(sum(leak$previous_colorectal_neoplasm[leak$diagnosis == "Colorectal"] == "yes") == 36)
+
+tab_split <- dataset %>% count(set = ifelse(test, "test", "development"), diagnosis, contrast) %>%
+  pivot_wider(names_from = c(set, contrast), values_from = n)
+save_csv(tab_split, "split.csv")
+show_table(tab_split, "Development and test sets by class and contrast")
+
+# Lesion size (largest diameter on CT, from the clinical file) and its correlation with sphericity
+size <- read_csv(here("bd_clinicos_Carol.csv"), col_types = cols(.default = "c")) %>%
+  transmute(id_table, size_mm = as.numeric(str_extract(medida_mm, "\\d+")))
+bs <- dataset %>% left_join(size, by = "id_table")
+stopifnot(!anyNA(bs$size_mm))
+tab_size <- bs %>% group_by(diagnosis) %>% summarise(median_size_mm = median(size_mm), .groups = "drop") %>%
+  mutate(cor_sphericity_log_size = cor(bs$sphericity, log(bs$size_mm)))
+save_csv(tab_size, "size.csv")
+show_table(tab_size %>% mutate(across(where(is.double), ~ fmt(.x, 2))),
+           "Size (mm) by class and correlation between sphericity and log size")
+```
+
+# Repeated cross-validation in the development set
+
+Five folds stratified by class and contrast, 20 repetitions (100 evaluations), the same folds for all models. With one lesion per patient, grouping by patient is the same as splitting by lesion.
+
+```{r cv}
+cv_predictions <- function() {
+  out <- list(); imps <- list()
+  for (r in seq_len(REPS)) {
+    f <- grouped_folds(dev$stratum, dev$patient_id, k = 5, seed = SEED + r)
+    for (j in 1:5) {
+      tr <- dev[f != j, ]; va <- dev[f == j, ]; Xva <- model_matrix(va); k <- (r - 1) * 5 + j
+      for (n in names(FIT_CV)) {
+        m <- FIT_CV[[n]](tr); p <- predict(m, Xva)
+        out[[length(out) + 1]] <- data.frame(rep = r, eval = k, model = n, n_train = nrow(tr),
+                                             id_table = va$id_table, contrast = va$contrast, y = va$y_lung, p = p)
+        if (n == MODEL_NAMES[3]) {
+          set.seed(SEED + k)
+          imps[[length(imps) + 1]] <- data.frame(eval = k, t(permutation_importance(m, Xva, va$y_lung, N_PERM)))
+        }
+      }
+    }
+  }
+  list(pred = bind_rows(out), imp = bind_rows(imps))
+}
+cache_file <- file.path(folder, "data", paste0("cache_", RUN, ".rds"))
+key <- rlang::hash(list(dev, readLines(here("R", "models.R"), encoding = "UTF-8"), body(cv_predictions),
+                        REPS, N_PERM, INCLUDE_LOBE,
+                        as.character(packageVersion("xgboost")), as.character(packageVersion("logistf"))))
+cache <- if (file.exists(cache_file)) readRDS(cache_file) else NULL
+if (is.null(cache) || !identical(cache$key, key)) {
+  cache <- list(key = key, cv = cv_predictions()); saveRDS(cache, cache_file)
+}
+pred_all <- cache$cv$pred
+pred <- pred_all %>% filter(model %in% MODEL_NAMES) %>% mutate(model = factor(model, MODEL_NAMES))
+
+met_rep <- pred %>% group_by(model, rep) %>% summarise(m = list(metrics(y, p)), .groups = "drop") %>% unnest_wider(m)
+met_eval <- pred %>% group_by(model, eval) %>%
+  summarise(n_test = n(), n_train = first(n_train), m = list(metrics(y, p)), .groups = "drop") %>% unnest_wider(m)
+tab_cv <- met_rep %>% group_by(model) %>%
+  summarise(across(c(F1, AUC, Brier, sensitivity, specificity, F1_all_lung), list(mean = mean, sd = sd)), .groups = "drop")
+save_csv(tab_cv, "cv_performance.csv")
+tab_cv %>% transmute(Model = model, F1 = fmt_msd(F1_mean, F1_sd), AUC = fmt_msd(AUC_mean, AUC_sd),
+                     Brier = fmt_msd(Brier_mean, Brier_sd),
+                     Sensitivity = fmt_msd(sensitivity_mean, sensitivity_sd),
+                     Specificity = fmt_msd(specificity_mean, specificity_sd)) %>%
+  show_table(paste0("Mean (SD) over 20 repetitions, each pooling the ", nrow(dev),
+                    " out-of-sample predictions. F1 of classifying every lesion as lung: ",
+                    fmt(mean(tab_cv$F1_all_lung_mean), 3)))
+```
+
+**Paired comparisons.** For each metric, the difference between two models is computed in each of the 100 evaluations. The table reports the mean of these per-fold differences, which is the quantity tested by the corrected t test of Nadeau and Bengio (the main test), and, for reference, the difference between the means of the table above. The paired Wilcoxon test is reported as a measure of consistency across folds; it treats the evaluations as independent.
+
+```{r tests}
+sizes <- met_eval %>% filter(model == MODEL_NAMES[1]) %>% arrange(eval)
+compare <- function(pair, met_eval_, met_rep_) bind_rows(lapply(c("F1", "AUC", "Brier"), function(met) {
+  a <- met_eval_ %>% filter(model == pair[1]) %>% arrange(eval) %>% pull(met)
+  b <- met_eval_ %>% filter(model == pair[2]) %>% arrange(eval) %>% pull(met)
+  d <- a - b
+  ra <- met_rep_ %>% filter(model == pair[1]) %>% arrange(rep) %>% pull(met)
+  rb <- met_rep_ %>% filter(model == pair[2]) %>% arrange(rep) %>% pull(met)
+  tibble(comparison = paste(SHORT[pair[1]], "-", SHORT[pair[2]]), metric = met,
+         mean_fold_difference = mean(d), difference_of_means = mean(ra - rb),
+         first_better = mean(if (met == "Brier") d < 0 else d > 0),
+         p_nadeau_bengio = nadeau_bengio(d, sizes$n_test, sizes$n_train),
+         p_wilcoxon = if (any(d != 0)) wilcox.test(d, exact = FALSE)$p.value else 1)
+}))
+pairs <- list(c(MODEL_NAMES[2], MODEL_NAMES[1]), c(MODEL_NAMES[3], MODEL_NAMES[1]), c(MODEL_NAMES[3], MODEL_NAMES[2]))
+tab_tests <- bind_rows(lapply(pairs, compare, met_eval, met_rep))
+save_csv(tab_tests, "cv_tests.csv")
+tab_tests %>% mutate(across(c(mean_fold_difference, difference_of_means), ~ fmt(.x, 3)),
+                     first_better = paste0(fmt(100 * first_better, 0), "%"),
+                     across(starts_with("p_"), fmt_p)) %>%
+  show_table("Differences between models. For the Brier score, a negative difference favors the first model")
+```
+
+# Interpretation
+
+## Coefficients of model 2
+
+Fitted on the whole development set. The coefficients are on the standardized scale (per standard deviation; for sphericity, after Yeo-Johnson) and are shrunk by the penalty, so they compare the weight of the variables in the prediction model, without intervals or p-values.
+
+```{r coef_l2}
+m2_dev <- fit_model2(dev)
+tab_l2 <- tibble(term = names(m2_dev$coef), coef_per_sd = m2_dev$coef, odds_ratio_per_sd = exp(m2_dev$coef))
+save_csv(tab_l2, "model2_l2_coefficients.csv")
+tab_l2 %>% mutate(term = LABEL[term], across(where(is.double), ~ fmt(.x, 3))) %>%
+  show_table(paste0("Model 2 (L2, C = 1) in the development set; intercept ", fmt(m2_dev$intercept, 3)))
+```
+
+## Odds ratios from the Firth regression
+
+The same variables, with Firth's correction, in the development set. An odds ratio (OR) above 1 favors lung adenocarcinoma. 95% intervals from the penalized profile likelihood; p-values from the penalized likelihood ratio.
+
+```{r odds_ratios}
+tab_or <- firth_or(dev) %>%
+  mutate(variable = c(sph10 = "sphericity (per 0.1 increase)", age10 = "age (per 10 years)",
+                      female = "female sex (vs male)", smoking = "smoking (yes vs no)",
+                      multiple_nodules = "multiple nodules (vs solitary)",
+                      lower_lobe = "middle or lower lobe (vs upper)")[term])
+save_csv(tab_or, "firth_odds_ratios.csv")
+tab_or %>% transmute(Variable = variable, OR = fmt(OR, 2), `95% CI` = paste(fmt(ci_low, 2), "to", fmt(ci_high, 2)),
+                     p = fmt_p(p)) %>% show_table("Firth regression in the development set")
+iqr <- quantile(dev$sphericity, c(0.25, 0.75))
+tab_iqr <- tibble(q1 = iqr[1], q3 = iqr[2],
+                  or_q1_to_q3 = exp(tab_or$coef[tab_or$term == "sph10"] * 10 * diff(iqr)),
+                  primary_tumors_in_non_smokers = sum(dev$y_lung == 1 & dev$smoking == "No"))
+save_csv(tab_iqr, "sphericity_quartiles.csv")
+show_table(tab_iqr %>% mutate(across(where(is.double), ~ fmt(.x, 2))), "Sphericity: odds ratio from the first to the third quartile")
+```
+
+## Joint test of the added variables
+
+```{r joint_test}
+tab_joint <- joint_test(dev)
+save_csv(tab_joint, "joint_test.csv")
+tab_joint %>% mutate(statistic = fmt(statistic, 2), p = fmt_p(p)) %>%
+  show_table("Likelihood ratio: full model against the model with sphericity only (H0: the added coefficients are zero)")
+```
+
+## Linearity
+
+Likelihood ratio between the linear form and a natural cubic spline with 3 degrees of freedom, for sphericity and for age, in an unpenalized logistic regression with all the variables of model 2.
+
+```{r linearity}
+dd_dev <- firth_data(dev)
+terms <- attr(terms(firth_formula()), "term.labels")
+with_spline <- function(v) as.formula(paste("y ~", paste(ifelse(terms == v, paste0("splines::ns(", v, ", 3)"), terms), collapse = " + ")))
+lin <- glm(firth_formula(), family = binomial, data = dd_dev)
+tab_lin <- tibble(term = c("sphericity", "age"),
+                  p = c(anova(lin, glm(with_spline("sph10"), family = binomial, data = dd_dev), test = "LRT")$`Pr(>Chi)`[2],
+                        anova(lin, glm(with_spline("age10"), family = binomial, data = dd_dev), test = "LRT")$`Pr(>Chi)`[2]))
+save_csv(tab_lin, "linearity.csv")
+tab_lin %>% mutate(p = fmt_p(p)) %>% show_table("Linear form against a natural spline with 3 degrees of freedom")
+```
+
+## Permutation importance in model 3
+
+```{r importance}
+tab_imp <- cache$cv$imp %>% pivot_longer(all_of(VARS), names_to = "variable", values_to = "dB") %>%
+  group_by(variable) %>% summarise(mean = mean(dB), sd = sd(dB), .groups = "drop") %>%
+  mutate(variable = LABEL[variable]) %>% arrange(desc(mean))
+save_csv(tab_imp, "model3_permutation_importance.csv")
+tab_imp %>% mutate(across(where(is.double), ~ fmt(.x, 4))) %>%
+  show_table("Model 3: mean (SD) increase in the Brier score when each variable is permuted")
+```
+
+# Test set
+
+The three models are fitted on the whole development set and evaluated once on the test set. The 95% intervals come from 2000 bootstrap resamples of the test lesions, the same for all models.
+
+```{r test_set}
+final <- lapply(FIT, function(f) f(dev))
+X_test <- model_matrix(test); y_test <- test$y_lung
+prob_test <- lapply(final, predict, X_test)
+met_test <- lapply(prob_test, function(p) metrics(y_test, p))
+set.seed(SEED); boot <- list()
+while (length(boot) < N_BOOT) {
+  i <- sample(seq_len(nrow(test)), nrow(test), replace = TRUE)
+  if (length(unique(y_test[i])) < 2) next
+  boot[[length(boot) + 1]] <- lapply(prob_test, function(p) metrics(y_test[i], p[i]))
+}
+rows <- list()
+for (met in c("F1", "AUC", "Brier", "sensitivity", "specificity")) {
+  for (n in MODEL_NAMES) {
+    bb <- sapply(boot, function(x) x[[n]][met])
+    rows[[length(rows) + 1]] <- tibble(metric = met, model = n, value = met_test[[n]][met],
+                                       ci_low = quantile(bb, 0.025), ci_high = quantile(bb, 0.975))
+  }
+  if (met %in% c("F1", "AUC", "Brier")) for (pr in pairs) {
+    bb <- sapply(boot, function(x) x[[pr[1]]][met] - x[[pr[2]]][met])
+    rows[[length(rows) + 1]] <- tibble(metric = met, model = paste("difference", SHORT[pr[1]], "-", SHORT[pr[2]]),
+                                       value = met_test[[pr[1]]][met] - met_test[[pr[2]]][met],
+                                       ci_low = quantile(bb, 0.025), ci_high = quantile(bb, 0.975))
+  }
+}
+tab_test <- bind_rows(rows); save_csv(tab_test, "test_performance.csv")
+tab_test %>% mutate(across(where(is.double), ~ fmt(.x, 3))) %>%
+  show_table(paste0("Test set: ", nrow(test), " lesions. F1 of classifying every lesion as lung: ",
+                    fmt(met_test[[1]]["F1_all_lung"], 3)))
+```
+
+## Random test sets
+
+To see whether the held-out test set was a favorable draw, the split was repeated 200 times on the 90 lesions, with the same counts by class and contrast as the test set. In each draw, the three models are fitted on the remaining lesions and evaluated on the drawn ones.
+
+```{r random_splits}
+N_DRAWS <- 200
+quota <- test %>% count(stratum)
+cache_draws <- file.path(folder, "data", paste0("cache_", RUN, "_random_splits.rds"))
+key_draws <- rlang::hash(list(key, dataset, quota, N_DRAWS))
+draws <- if (file.exists(cache_draws)) readRDS(cache_draws) else NULL
+if (is.null(draws) || !identical(draws$key, key_draws)) {
+  res <- lapply(seq_len(N_DRAWS), function(s) {
+    set.seed(SEED + 1000 + s)
+    ids <- unlist(lapply(seq_len(nrow(quota)), function(i)
+      sample(dataset$id_table[dataset$stratum == quota$stratum[i]], quota$n[i])))
+    te <- dataset %>% filter(id_table %in% ids); tr <- dataset %>% filter(!id_table %in% ids)
+    bind_rows(lapply(MODEL_NAMES, function(n) tibble(draw = s, model = n,
+      !!!as.list(metrics(te$y_lung, predict(FIT[[n]](tr), model_matrix(te)))[c("F1", "AUC", "Brier")]))))
+  })
+  draws <- list(key = key_draws, res = bind_rows(res)); saveRDS(draws, cache_draws)
+}
+dist_draws <- draws$res %>% pivot_longer(c(F1, AUC, Brier), names_to = "metric") %>%
+  pivot_wider(names_from = model, values_from = value) %>%
+  mutate(`M2 - M1` = .data[[MODEL_NAMES[2]]] - .data[[MODEL_NAMES[1]]]) %>%
+  pivot_longer(c(all_of(MODEL_NAMES), `M2 - M1`), names_to = "model") %>%
+  left_join(bind_rows(lapply(c("F1", "AUC", "Brier"), function(met) tibble(metric = met,
+    model = c(MODEL_NAMES, "M2 - M1"),
+    held_out = c(sapply(MODEL_NAMES, function(n) met_test[[n]][met]),
+                 met_test[[MODEL_NAMES[2]]][met] - met_test[[MODEL_NAMES[1]]][met])))),
+    by = c("metric", "model")) %>%
+  group_by(metric, model) %>%
+  summarise(min = min(value), p2.5 = quantile(value, 0.025), median = median(value), p97.5 = quantile(value, 0.975),
+            max = max(value), held_out = first(held_out),
+            share_below_held_out = mean(value < first(held_out)),
+            share_m2_better = if (first(model) == "M2 - M1") mean(if (first(metric) == "Brier") value < 0 else value > 0) else NA_real_,
+            .groups = "drop")
+save_csv(dist_draws, "random_splits.csv")
+dist_draws %>% mutate(across(where(is.double), ~ fmt(.x, 3))) %>%
+  show_table("200 random test sets: distribution of performance and position of the held-out test set")
+```
+
+# Calibration
+
+In the cross-validation predictions (each repetition pooling the `r nrow(dev)` out-of-sample predictions): calibration intercept (ideal value 0) and calibration slope (ideal value 1; below 1, predictions that are too extreme).
+
+```{r calibration}
+cal_rep <- pred_all %>% group_by(model, rep) %>%
+  summarise(intercept = { lp <- qlogis(pmin(pmax(p, 1e-6), 1 - 1e-6)); unname(coef(glm(y ~ offset(lp), family = binomial))[1]) },
+            slope = calibration_slope(y, p), .groups = "drop")
+tab_cal <- cal_rep %>% group_by(model) %>%
+  summarise(intercept_median = median(intercept), intercept_p5 = quantile(intercept, 0.05), intercept_p95 = quantile(intercept, 0.95),
+            slope_median = median(slope), slope_p5 = quantile(slope, 0.05), slope_p95 = quantile(slope, 0.95), .groups = "drop") %>%
+  mutate(model = factor(model, c(MODEL_NAMES, FIRTH_NAME))) %>% arrange(model)
+save_csv(tab_cal, "calibration.csv")
+tab_cal %>% transmute(Model = model,
+                      `Intercept (median; 5th to 95th percentile)` = paste0(fmt(intercept_median, 2), " (", fmt(intercept_p5, 2), " to ", fmt(intercept_p95, 2), ")"),
+                      `Slope (median; 5th to 95th percentile)` = paste0(fmt(slope_median, 2), " (", fmt(slope_p5, 2), " to ", fmt(slope_p95, 2), ")")) %>%
+  show_table("Calibration over the 20 cross-validation repetitions")
+
+p_grid <- seq(0.05, 0.95, by = 0.01)
+curves <- pred %>% group_by(model, rep) %>%
+  group_modify(~ tibble(p = p_grid, obs = predict(loess(y ~ p, data = .x, span = 0.9, degree = 1),
+                                                  newdata = data.frame(p = p_grid)))) %>%
+  group_by(model, p) %>% summarise(obs = mean(obs, na.rm = TRUE), .groups = "drop") %>% filter(!is.na(obs))
+p_range <- pred %>% group_by(model) %>% summarise(p05 = quantile(p, 0.05), p95 = quantile(p, 0.95))
+curves <- curves %>% left_join(p_range, by = "model") %>% filter(p >= p05, p <= p95)
+save_csv(curves, "calibration_curves.csv")
+g <- ggplot(curves, aes(p, pmin(pmax(obs, 0), 1), colour = model)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_line(linewidth = 1) +
+  scale_colour_manual(values = setNames(c("#7a7a7a", "#1b7f6f", "#7a5cb8"), MODEL_NAMES), name = NULL) +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(x = "Predicted probability of lung primary", y = "Observed proportion of lung primary") +
+  theme_minimal(base_size = 11) + theme(legend.position = "bottom")
+ggsave(file.path(out_dir, "figures", "calibration_curves.png"), g, width = 7, height = 6.5, dpi = 300, bg = "white")
+g
+```
+
+# Sensitivity analysis: all lesions
+
+The cross-validation is repeated with all 74 lesions of the development patients, with folds grouped by patient, to measure the effect of keeping one lesion per patient.
+
+```{r all_lesions}
+cv_summary <- function(d, reps = REPS, seed = SEED) {
+  out <- list()
+  for (r in seq_len(reps)) {
+    f <- grouped_folds(d$stratum, d$patient_id, k = 5, seed = seed + r)
+    for (j in 1:5) {
+      tr <- d[f != j, ]; va <- d[f == j, ]
+      for (n in MODEL_NAMES) out[[length(out) + 1]] <- data.frame(rep = r, model = n, y = va$y_lung,
+                                                                  p = predict(FIT[[n]](tr), model_matrix(va)))
+    }
+  }
+  bind_rows(out) %>% group_by(model, rep) %>% summarise(m = list(metrics(y, p)), .groups = "drop") %>%
+    unnest_wider(m) %>% group_by(model) %>% summarise(F1 = mean(F1), AUC = mean(AUC), Brier = mean(Brier), .groups = "drop")
+}
+dev_all <- all_lesions %>% filter(!patient_id %in% test_patients)
+stopifnot(nrow(dev_all) == 74)
+cache_all <- file.path(folder, "data", paste0("cache_", RUN, "_all_lesions.rds"))
+key_all <- rlang::hash(list(key, body(cv_summary), dev_all))
+sens <- if (file.exists(cache_all)) readRDS(cache_all) else NULL
+if (is.null(sens) || !identical(sens$key, key_all)) {
+  sens <- list(key = key_all, cv = cv_summary(dev_all), or = firth_or(dev_all))
+  saveRDS(sens, cache_all)
+}
+tab_all <- bind_rows(
+  tab_cv %>% transmute(model, F1 = F1_mean, AUC = AUC_mean, Brier = Brier_mean, analysis = paste0("one lesion per patient (", nrow(dev), " lesions)")),
+  sens$cv %>% mutate(analysis = paste0("all lesions (", nrow(dev_all), " lesions; folds by patient)"))) %>%
+  mutate(model = SHORT[as.character(model)])
+save_csv(tab_all, "sensitivity_all_lesions.csv")
+tab_all %>% mutate(across(where(is.double), ~ fmt(.x, 3))) %>% show_table("Cross-validation with all lesions")
+```
+
+# Exploratory analysis by use of contrast
+
+The cross-validation predictions are summarized separately for scans with and without contrast. This analysis was not specified in advance. The models do not change: contrast only stratifies the folds. The 95% intervals for the AUC come from 2000 bootstrap resamples of the lesions in each subgroup (one lesion per patient, so resampling lesions is resampling patients); in each resample, the AUC is recomputed in each repetition and averaged over the 20 repetitions. The intervals are conditional on the cross-validation predictions.
+
+```{r contrast}
+cv_contrast <- pred %>% group_by(model, rep, contrast) %>%
+  summarise(m = list(metrics(y, p)), .groups = "drop") %>% unnest_wider(m) %>%
+  group_by(model, contrast) %>% summarise(across(c(F1, AUC, Brier), mean), .groups = "drop")
+n_contrast <- dev %>% count(contrast, diagnosis) %>% pivot_wider(names_from = diagnosis, values_from = n)
+nodules_contrast <- dataset %>% group_by(diagnosis, contrast) %>%
+  summarise(n = n(), multiple_nodules = mean(nodules == "Multiple"), smokers = mean(smoking == "Yes"), .groups = "drop")
+save_csv(cv_contrast, "cv_by_contrast.csv"); save_csv(n_contrast, "n_by_contrast.csv")
+save_csv(nodules_contrast, "nodules_smoking_by_contrast.csv")
+cv_contrast %>% mutate(across(where(is.double), ~ fmt(.x, 3))) %>% show_table("Cross-validation by contrast (mean of 20 repetitions)")
+show_table(n_contrast, "Development lesions by contrast and class")
+nodules_contrast %>% mutate(across(c(multiple_nodules, smokers), ~ paste0(fmt(100 * .x, 0), "%"))) %>%
+  show_table("Multiple nodules and smoking by class and contrast (90 lesions)")
+
+# Bootstrap intervals for the AUC of models 1 and 2 in each subgroup
+pred_matrix <- function(sub, mod) sub %>% filter(model == mod) %>% select(id_table, rep, p) %>%
+  pivot_wider(names_from = rep, values_from = p) %>% arrange(id_table)
+mean_auc <- function(P, y) mean(apply(P, 2, auc_mw, y = y))
+ci_rows <- list()
+for (ct in c("No", "Yes")) {
+  sub <- pred %>% filter(contrast == ct)
+  m1 <- pred_matrix(sub, MODEL_NAMES[1]); m2 <- pred_matrix(sub, MODEL_NAMES[2])
+  stopifnot(identical(m1$id_table, m2$id_table))
+  y <- sub %>% distinct(id_table, y) %>% arrange(id_table) %>% pull(y)
+  P1 <- as.matrix(m1[, -1]); P2 <- as.matrix(m2[, -1])
+  est <- c(mean_auc(P1, y), mean_auc(P2, y))
+  set.seed(SEED)
+  bt <- t(replicate(N_BOOT, {
+    i <- sample(seq_along(y), replace = TRUE)
+    if (length(unique(y[i])) < 2) return(c(NA, NA))
+    c(mean_auc(P1[i, , drop = FALSE], y[i]), mean_auc(P2[i, , drop = FALSE], y[i]))
+  }))
+  ok <- stats::complete.cases(bt); dif <- bt[ok, 2] - bt[ok, 1]
+  ci_rows[[ct]] <- tibble(contrast = ct, n = length(y), primary = sum(y == 1), metastases = sum(y == 0),
+                          measure = c("AUC model 1", "AUC model 2", "difference M2 - M1"),
+                          estimate = c(est, est[2] - est[1]),
+                          ci_low = c(quantile(bt[ok, 1], 0.025), quantile(bt[ok, 2], 0.025), quantile(dif, 0.025)),
+                          ci_high = c(quantile(bt[ok, 1], 0.975), quantile(bt[ok, 2], 0.975), quantile(dif, 0.975)),
+                          valid_resamples = sum(ok))
+}
+tab_contrast_ci <- bind_rows(ci_rows)
+save_csv(tab_contrast_ci, "cv_by_contrast_ci.csv")
+tab_contrast_ci %>% mutate(across(c(estimate, ci_low, ci_high), ~ fmt(.x, 3))) %>%
+  show_table("AUC by contrast with 95% bootstrap intervals")
+```
+
+# Model 2 with the L2 penalty and with Firth's correction {-}
+
+Firth regression with the FLIC intercept correction is evaluated as a prediction model in the same 100 evaluations.
+
+```{r l2_firth}
+pred_f <- pred_all %>% filter(model %in% c(MODEL_NAMES[2], FIRTH_NAME))
+met_rep_f <- pred_f %>% group_by(model, rep) %>% summarise(m = list(metrics(y, p)), .groups = "drop") %>% unnest_wider(m)
+met_eval_f <- pred_f %>% group_by(model, eval) %>% summarise(n_test = n(), n_train = first(n_train), m = list(metrics(y, p)), .groups = "drop") %>% unnest_wider(m)
+tab_lf <- met_rep_f %>% group_by(model) %>% summarise(across(c(F1, AUC, Brier), mean), .groups = "drop") %>%
+  left_join(tab_cal %>% transmute(model = as.character(model), slope = slope_median), by = "model")
+tab_lf_tests <- compare(c(FIRTH_NAME, MODEL_NAMES[2]), met_eval_f, met_rep_f)
+save_csv(tab_lf, "l2_vs_firth.csv"); save_csv(tab_lf_tests, "l2_vs_firth_tests.csv")
+tab_lf %>% mutate(across(where(is.double), ~ fmt(.x, 3))) %>% show_table("Model 2 with L2 (C = 1) and with Firth's correction, same 100 evaluations")
+tab_lf_tests %>% mutate(across(where(is.double), ~ fmt(.x, 3))) %>% show_table("Firth minus L2")
+```
+
+# Session information {-}
+
+```{r session}
+sessionInfo()
+```
