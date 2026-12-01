@@ -1,0 +1,19 @@
+# Patient data and anything derived from it: never publish
+*.csv
+*.rds
+*.RData
+*.xlsx
+*.xls
+analysis/data/
+analysis/output/
+
+# Rendered reports (they contain lesion-level tables)
+*.html
+*_files/
+*.md
+!README.md
+
+# RStudio files
+.Rhistory
+.Rproj.user/
+*.Rproj
